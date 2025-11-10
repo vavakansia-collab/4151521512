@@ -10,6 +10,7 @@ from aiogram.types import (
 PUBLISH_BUTTON_TEXT = "📢 Опубликовать объявление"
 PRICE_EXCHANGE_TEXT = "Обмен"
 PRICE_NEGOTIABLE_TEXT = "Жду предложений"
+SUBSCRIPTION_CHECK_CALLBACK = "subscription:check"
 
 
 def main_menu_keyboard() -> ReplyKeyboardMarkup:
@@ -88,5 +89,19 @@ def moderation_keyboard(ad_id: int) -> InlineKeyboardMarkup:
                     callback_data=f"moderate:reject:{ad_id}",
                 ),
             ]
+        ]
+    )
+
+
+def subscription_keyboard(link: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="Подписаться на канал", url=link)],
+            [
+                InlineKeyboardButton(
+                    text="✅ Проверить подписку",
+                    callback_data=SUBSCRIPTION_CHECK_CALLBACK,
+                )
+            ],
         ]
     )

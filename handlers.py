@@ -4,9 +4,10 @@ import html
 from typing import Sequence
 
 from aiogram import F, Router
-from aiogram.enums import ParseMode
+from aiogram.enums import ChatMemberStatus, ParseMode
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (
     CallbackQuery,
     InputMediaPhoto,
@@ -20,12 +21,14 @@ from keyboards import (
     PRICE_EXCHANGE_TEXT,
     PRICE_NEGOTIABLE_TEXT,
     PUBLISH_BUTTON_TEXT,
+    SUBSCRIPTION_CHECK_CALLBACK,
     confirmation_keyboard,
     main_menu_keyboard,
     moderation_keyboard,
     photos_keyboard,
     price_choice_keyboard,
     publish_keyboard,
+    subscription_keyboard,
 )
 from states import AdCreationState
 
@@ -39,6 +42,13 @@ def create_router(database: Database, settings: Settings) -> Router:
         if user is None:
             return
         await state.clear()
+        if not await _ensure_subscription(
+            message=message,
+            bot=message.bot,
+            user_id=user.id,
+            settings=settings,
+        ):
+            return
         await database.add_user(
             user_id=user.id,
             username=user.username,
@@ -54,6 +64,13 @@ def create_router(database: Database, settings: Settings) -> Router:
     async def start_ad_creation(message: Message, state: FSMContext) -> None:
         user = message.from_user
         if user is None:
+            return
+        if not await _ensure_subscription(
+            message=message,
+            bot=message.bot,
+            user_id=user.id,
+            settings=settings,
+        ):
             return
 
         if await state.get_state():
@@ -247,6 +264,31 @@ def create_router(database: Database, settings: Settings) -> Router:
             reply_markup=moderation_keyboard(ad.ad_id),
         )
 
+    @router.callback_query(F.data == SUBSCRIPTION_CHECK_CALLBACK)
+    async def subscription_check(callback: CallbackQuery) -> None:
+        user = callback.from_user
+        if user is None or callback.message is None:
+            return
+        if not settings.required_channel_username:
+            await callback.answer("Подписка не требуется.")
+            return
+        is_member = await _has_subscription(
+            bot=callback.message.bot,
+            user_id=user.id,
+            channel_username=settings.required_channel_username,
+        )
+        if is_member:
+            await callback.answer("Подписка подтверждена ✅")
+            await callback.message.answer(
+                "Спасибо! Теперь можно продолжить.",
+                reply_markup=main_menu_keyboard(),
+            )
+        else:
+            await callback.answer(
+                "Не удалось подтвердить подписку. Убедитесь, что подписались, и попробуйте снова.",
+                show_alert=True,
+            )
+
     @router.callback_query(F.data.startswith("moderate:"))
     async def moderate(callback: CallbackQuery) -> None:
         moderator = callback.from_user
@@ -354,6 +396,55 @@ def _build_caption(description: str, price: str, author_id: int | None = None) -
 
 def _is_moderator(user_id: int, moderators: Sequence[int]) -> bool:
     return user_id in set(moderators)
+
+
+async def _ensure_subscription(
+    message: Message,
+    bot,
+    user_id: int,
+    settings: Settings,
+) -> bool:
+    if not settings.required_channel_username:
+        return True
+    is_member = await _has_subscription(
+        bot=bot,
+        user_id=user_id,
+        channel_username=settings.required_channel_username,
+    )
+    if is_member:
+        return True
+    link = _get_channel_link(settings)
+    await message.answer(
+        (
+            "Для использования бота подпишись на канал и нажми кнопку ниже."
+        ),
+        reply_markup=subscription_keyboard(link),
+    )
+    return False
+
+
+async def _has_subscription(
+    bot,
+    user_id: int,
+    channel_username: str,
+) -> bool:
+    chat_id = f"@{channel_username}"
+    try:
+        member = await bot.get_chat_member(chat_id, user_id)
+    except TelegramBadRequest:
+        return False
+    return member.status not in {
+        ChatMemberStatus.LEFT,
+        ChatMemberStatus.KICKED,
+    }
+
+
+def _get_channel_link(settings: Settings) -> str:
+    if settings.required_channel_link:
+        return settings.required_channel_link
+    if settings.required_channel_username:
+        return f"https://t.me/{settings.required_channel_username}"
+    return "https://t.me/"
 
 
 def _format_price(value: str) -> str:

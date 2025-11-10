@@ -11,6 +11,7 @@
    MARKETPLACE_CHAT_ID = -100...
    ADMIN_IDS = [123456789]
    MODERATOR_IDS = []
+   REQUIRED_CHANNEL = "vapemarketpvl"  # username канала для обязательной подписки
    ```
    Если канал/группа — используйте отрицательный ID (`-100...`). Узнать ID можно через `@getidsbot`.
 
