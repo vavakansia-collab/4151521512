@@ -177,7 +177,7 @@ class Database:
             ad_id=row["ad_id"],
             author_id=row["author_id"],
             description=row["description"],
-            price=row["price"],
+            price=str(row["price"]),
             photos=photos,
             status=row["status"],
             created_at=row["created_at"],
