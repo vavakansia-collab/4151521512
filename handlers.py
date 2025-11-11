@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import html
-from typing import Sequence
+import re
+from typing import Optional, Sequence
 
 from aiogram import F, Router
 from aiogram.enums import ChatMemberStatus, ParseMode
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
-from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (
     CallbackQuery,
     InputMediaPhoto,
@@ -18,10 +19,23 @@ from aiogram.types import (
 from config import Settings
 from database import Ad, Database
 from keyboards import (
+    AD_STATUS_ACTIVE,
+    AD_STATUS_AVAILABLE,
+    AD_STATUS_INACTIVE,
+    AD_STATUS_SOLD,
+    AD_TYPE_BUY,
+    AD_TYPE_SELL,
     PRICE_EXCHANGE_TEXT,
     PRICE_NEGOTIABLE_TEXT,
     PUBLISH_BUTTON_TEXT,
+    STATUS_ACTIVE_LABEL,
+    STATUS_AVAILABLE_LABEL,
+    STATUS_BUTTON_TEXT,
+    STATUS_INACTIVE_LABEL,
+    STATUS_SOLD_LABEL,
     SUBSCRIPTION_CHECK_CALLBACK,
+    ad_status_keyboard,
+    ad_type_keyboard,
     confirmation_keyboard,
     main_menu_keyboard,
     moderation_keyboard,
@@ -30,7 +44,10 @@ from keyboards import (
     publish_keyboard,
     subscription_keyboard,
 )
-from states import AdCreationState
+from states import AdCreationState, AdStatusState, BuyRequestState
+
+
+BOT_PROMO_LINE = "🤖 Разместить объявление: @vapemarketpvl_bot"
 
 
 def create_router(database: Database, settings: Settings) -> Router:
@@ -79,12 +96,74 @@ def create_router(database: Database, settings: Settings) -> Router:
             )
             return
 
-        await state.set_state(AdCreationState.waiting_for_photos)
-        await state.update_data(photos=[])
         await message.answer(
+            "Что хотите сделать?",
+            reply_markup=ad_type_keyboard(),
+        )
+
+    @router.message(F.text == STATUS_BUTTON_TEXT)
+    async def request_status_change(message: Message, state: FSMContext) -> None:
+        user = message.from_user
+        if user is None:
+            return
+        if not await _ensure_subscription(
+            message=message,
+            bot=message.bot,
+            user_id=user.id,
+            settings=settings,
+        ):
+            return
+        current_state = await state.get_state()
+        if current_state and current_state != AdStatusState.waiting_for_link:
+            await message.answer(
+                "Сначала завершите текущее действие или нажмите «Отмена».",
+            )
+            return
+        await state.set_state(AdStatusState.waiting_for_link)
+        await message.answer(
+            "Отправь ссылку на опубликованное объявление из канала. "
+            "Для отмены введи «Отмена».",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+
+    @router.callback_query(F.data == AD_TYPE_SELL)
+    async def choose_sell(callback: CallbackQuery, state: FSMContext) -> None:
+        user = callback.from_user
+        if user is None:
+            return
+        if await state.get_state():
+            await callback.answer(
+                "Сначала завершите текущее объявление или нажмите «Отмена».",
+                show_alert=True,
+            )
+            return
+        await state.set_state(AdCreationState.waiting_for_photos)
+        await state.update_data(photos=[], ad_type="sell")
+        await callback.message.answer(
             "Загрузи от 1 до 5 фото товара. После загрузки нажми «Готово».",
             reply_markup=photos_keyboard(),
         )
+        await callback.answer()
+
+    @router.callback_query(F.data == AD_TYPE_BUY)
+    async def choose_buy(callback: CallbackQuery, state: FSMContext) -> None:
+        user = callback.from_user
+        if user is None:
+            return
+        if await state.get_state():
+            await callback.answer(
+                "Сначала завершите текущее объявление или нажмите «Отмена».",
+                show_alert=True,
+            )
+            return
+        await state.set_state(BuyRequestState.waiting_for_text)
+        await state.update_data(ad_type="buy")
+        await callback.message.answer(
+            "Опишите, что хотите купить. Можно указать характеристики, бюджет, способы связи.\n"
+            "Когда будете готовы, пришлите текст одним сообщением.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        await callback.answer()
 
     @router.message(AdCreationState.waiting_for_photos, F.photo)
     async def collect_photos(message: Message, state: FSMContext) -> None:
@@ -168,13 +247,19 @@ def create_router(database: Database, settings: Settings) -> Router:
         await state.update_data(price=price_value)
         await state.set_state(AdCreationState.waiting_for_confirmation)
         data = await state.get_data()
+        ad_type = data.get("ad_type", "sell")
         await message.answer(
             "Отлично, вот как будет выглядеть объявление.",
             reply_markup=ReplyKeyboardRemove(),
         )
+        status_label = (
+            STATUS_AVAILABLE_LABEL if ad_type == "sell" else STATUS_ACTIVE_LABEL
+        )
         caption = _build_caption(
             description=data["description"],
             price=price_value,
+            ad_type=ad_type,
+            status_label=status_label,
         )
         await _send_media_preview(message, data["photos"], caption)
         await message.answer(
@@ -188,17 +273,133 @@ def create_router(database: Database, settings: Settings) -> Router:
             "Укажи цену в рублях числом или используй кнопку «Обмен» / «Жду предложений».",
         )
 
+    @router.message(AdStatusState.waiting_for_link, F.text)
+    async def status_link_handler(message: Message, state: FSMContext) -> None:
+        user = message.from_user
+        if user is None:
+            return
+        text = (message.text or "").strip()
+        if text.lower() == "отмена":
+            await state.clear()
+            await message.answer(
+                "Изменение статуса отменено.",
+                reply_markup=main_menu_keyboard(),
+            )
+            return
+
+        message_id = _extract_message_id_from_input(text)
+        if message_id is None and message.forward_from_chat:
+            if message.forward_from_chat.id == settings.marketplace_chat_id:
+                message_id = message.forward_from_message_id
+        if message_id is None:
+            await message.answer(
+                "Не удалось определить номер сообщения. Отправь ссылку вида https://t.me/канал/123.",
+            )
+            return
+
+        ad = await database.get_ad_by_marketplace_message(message_id)
+        if ad is None or ad.author_id != user.id:
+            await message.answer(
+                "Объявление не найдено или вы не являетесь его автором.",
+            )
+            return
+        if ad.marketplace_message_id is None:
+            await message.answer("Не удалось найти публикацию объявления в канале.")
+            return
+
+        await state.clear()
+        current_status = _resolve_status_label(ad)
+        await message.answer(
+            f"Текущий статус объявления №{ad.ad_id}: {current_status}\n"
+            "Выбери новый статус кнопками ниже.",
+            reply_markup=ad_status_keyboard(ad.ad_id, ad.ad_type, current_status),
+        )
+        await message.answer(
+            "Главное меню доступно ниже.",
+            reply_markup=main_menu_keyboard(),
+        )
+
+
+    @router.message(BuyRequestState.waiting_for_text, F.text)
+    async def buy_request_text(message: Message, state: FSMContext) -> None:
+        user = message.from_user
+        if user is None:
+            return
+        text = message.text.strip()
+        if text.lower() == "отмена":
+            await state.clear()
+            await message.answer(
+                "Создание заявки отменено.",
+                reply_markup=main_menu_keyboard(),
+            )
+            return
+        if len(text) < 10:
+            await message.answer("Опиши подробнее, что именно хочешь купить (минимум 10 символов).")
+            return
+
+        ad_id = await database.create_ad(
+            author_id=user.id,
+            description=text,
+            price="",
+            photos=[],
+            ad_type="buy",
+            status="pending",
+            status_label=STATUS_ACTIVE_LABEL,
+        )
+        await state.clear()
+        await message.answer(
+            "Заявка на покупку отправлена модераторам. Уведомим, когда появится решение.",
+            reply_markup=main_menu_keyboard(),
+        )
+        ad = await database.get_ad(ad_id)
+        if ad is None:
+            return
+        caption = _build_caption(
+            description=ad.description,
+            price=ad.price or None,
+            ad_type=ad.ad_type,
+            status_label=_resolve_status_label(ad),
+            author_id=ad.author_id,
+        )
+        await _send_ad_to_chat(
+            bot=message.bot,
+            chat_id=settings.moderation_chat_id,
+            ad=ad,
+            caption=caption,
+        )
+        await message.bot.send_message(
+            chat_id=settings.moderation_chat_id,
+            text=(
+                f"Новая заявка на модерацию №{ad.ad_id} от пользователя "
+                f"<a href='tg://user?id={ad.author_id}'>#{ad.author_id}</a> (покупка)."
+            ),
+            parse_mode=ParseMode.HTML,
+            reply_markup=moderation_keyboard(ad.ad_id),
+        )
+
+    @router.message(BuyRequestState.waiting_for_text)
+    async def buy_request_requires_text(message: Message) -> None:
+        await message.answer(
+            "Отправь текстовое описание того, что хочешь купить, или напиши «Отмена».",
+        )
+
     @router.callback_query(AdCreationState.waiting_for_confirmation, F.data == "ad:save")
     async def save_ad(callback: CallbackQuery, state: FSMContext) -> None:
         user = callback.from_user
         if user is None:
             return
         data = await state.get_data()
+        ad_type = data.get("ad_type", "sell")
+        status_label = (
+            STATUS_AVAILABLE_LABEL if ad_type == "sell" else STATUS_ACTIVE_LABEL
+        )
         ad_id = await database.create_ad(
             author_id=user.id,
             description=data["description"],
             price=data["price"],
             photos=data["photos"],
+            ad_type=ad_type,
+            status_label=status_label,
         )
         await state.clear()
         await callback.message.answer(
@@ -247,7 +448,13 @@ def create_router(database: Database, settings: Settings) -> Router:
             reply_markup=main_menu_keyboard(),
         )
         await callback.answer()
-        caption = _build_caption(ad.description, ad.price, author_id=ad.author_id)
+        caption = _build_caption(
+            ad.description,
+            ad.price or None,
+            ad.ad_type,
+            status_label=_resolve_status_label(ad),
+            author_id=ad.author_id,
+        )
         await _send_ad_to_chat(
             bot=callback.message.bot,
             chat_id=settings.moderation_chat_id,
@@ -289,6 +496,53 @@ def create_router(database: Database, settings: Settings) -> Router:
                 show_alert=True,
             )
 
+    @router.callback_query(F.data.startswith("adstatus:set:"))
+    async def change_status_callback(callback: CallbackQuery) -> None:
+        user = callback.from_user
+        if user is None or callback.message is None:
+            return
+        _, _, ad_id_str, status_key = callback.data.split(":")
+        try:
+            ad_id = int(ad_id_str)
+        except ValueError:
+            await callback.answer("Некорректный идентификатор.", show_alert=True)
+            return
+
+        ad = await database.get_ad(ad_id)
+        if ad is None:
+            await callback.answer("Объявление недоступно.", show_alert=True)
+            return
+        if ad.author_id != user.id:
+            await callback.answer("Вы не являетесь автором объявления.", show_alert=True)
+            return
+        if ad.marketplace_message_id is None:
+            await callback.answer("Объявление ещё не опубликовано.", show_alert=True)
+            return
+
+        status_options = _get_status_options(ad.ad_type)
+        new_status = status_options.get(status_key)
+        if new_status is None:
+            await callback.answer("Неизвестный статус.", show_alert=True)
+            return
+
+        if ad.status_label == new_status:
+            await callback.answer("Статус уже установлен.")
+            return
+
+        await database.update_status_label(ad.ad_id, new_status)
+        ad.status_label = new_status
+        await _update_marketplace_message(
+            bot=callback.message.bot,
+            chat_id=settings.marketplace_chat_id,
+            ad=ad,
+        )
+        await callback.message.edit_text(
+            f"Статус объявления №{ad.ad_id}: {new_status}\n"
+            "Можешь изменить снова при необходимости.",
+            reply_markup=ad_status_keyboard(ad.ad_id, ad.ad_type, new_status),
+        )
+        await callback.answer("Статус обновлен.")
+
     @router.callback_query(F.data.startswith("moderate:"))
     async def moderate(callback: CallbackQuery) -> None:
         moderator = callback.from_user
@@ -307,12 +561,21 @@ def create_router(database: Database, settings: Settings) -> Router:
             return
         if action == "approve":
             await database.update_ad_status(ad.ad_id, "published", moderator_id=moderator.id)
-            await _send_ad_to_chat(
+            message_id = await _send_ad_to_chat(
                 bot=callback.message.bot,
                 chat_id=settings.marketplace_chat_id,
                 ad=ad,
-                caption=_build_caption(ad.description, ad.price, author_id=ad.author_id),
+                caption=_build_caption(
+                    ad.description,
+                    ad.price or None,
+                    ad.ad_type,
+                    status_label=_resolve_status_label(ad),
+                    author_id=ad.author_id,
+                ),
             )
+            if message_id is not None:
+                await database.set_marketplace_message(ad.ad_id, message_id)
+                ad.marketplace_message_id = message_id
             await callback.message.bot.send_message(
                 chat_id=ad.author_id,
                 text=(
@@ -326,8 +589,7 @@ def create_router(database: Database, settings: Settings) -> Router:
             await callback.message.bot.send_message(
                 chat_id=ad.author_id,
                 text=(
-                    f"К сожалению, объявление №{ad.ad_id} отклонено модератором. "
-                    "Проверь данные и отправь снова."
+                    f"К сожалению, объявление №{ad.ad_id} отклонено модератором."
                 ),
             )
             await callback.answer("Объявление отклонено.")
@@ -359,18 +621,18 @@ async def _send_media_preview(message: Message, photos: Sequence[str], caption: 
     await message.answer_media_group(media)
 
 
-async def _send_ad_to_chat(bot, chat_id: int, ad: Ad, caption: str) -> None:
+async def _send_ad_to_chat(bot, chat_id: int, ad: Ad, caption: str) -> Optional[int]:
     if not ad.photos:
-        await bot.send_message(chat_id, caption, parse_mode=ParseMode.HTML)
-        return
+        message = await bot.send_message(chat_id, caption, parse_mode=ParseMode.HTML)
+        return message.message_id
     if len(ad.photos) == 1:
-        await bot.send_photo(
+        message = await bot.send_photo(
             chat_id=chat_id,
             photo=ad.photos[0],
             caption=caption,
             parse_mode=ParseMode.HTML,
         )
-        return
+        return message.message_id
     media = [
         InputMediaPhoto(
             media=photo_id,
@@ -379,19 +641,60 @@ async def _send_ad_to_chat(bot, chat_id: int, ad: Ad, caption: str) -> None:
         )
         for idx, photo_id in enumerate(ad.photos)
     ]
-    await bot.send_media_group(chat_id=chat_id, media=media)
+    messages = await bot.send_media_group(chat_id=chat_id, media=media)
+    if messages:
+        return messages[0].message_id
+    return None
 
 
-def _build_caption(description: str, price: str, author_id: int | None = None) -> str:
-    escaped_desc = html.escape(description)
-    price_text = _format_price(price)
-    caption = (
-        f"<b>📄 Описание:</b> {escaped_desc}\n"
-        f"<b>💵 Цена:</b> {price_text}"
+async def _update_marketplace_message(bot, chat_id: int, ad: Ad) -> None:
+    if ad.marketplace_message_id is None:
+        return
+    caption = _build_caption(
+        description=ad.description,
+        price=ad.price or None,
+        ad_type=ad.ad_type,
+        status_label=_resolve_status_label(ad),
+        author_id=ad.author_id,
     )
+    try:
+        if ad.photos:
+            await bot.edit_message_caption(
+                chat_id=chat_id,
+                message_id=ad.marketplace_message_id,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+            )
+        else:
+            await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=ad.marketplace_message_id,
+                text=caption,
+                parse_mode=ParseMode.HTML,
+            )
+    except TelegramBadRequest:
+        pass
+
+
+def _build_caption(
+    description: str,
+    price: str | None,
+    ad_type: str,
+    status_label: str | None = None,
+    author_id: int | None = None,
+) -> str:
+    escaped_desc = html.escape(description)
+    type_label = "Покупка" if ad_type == "buy" else "Продажа"
+    parts = [f"<b>📦 Тип:</b> {type_label}", f"<b>📄 Описание:</b> {escaped_desc}"]
+    if price:
+        price_text = _format_price(price)
+        parts.append(f"<b>💵 Цена:</b> {price_text}")
+    if status_label:
+        parts.append(f"<b>📊 Статус:</b> {status_label}")
     if author_id:
-        caption += f"\n<b>👤 Автор:</b> <a href='tg://user?id={author_id}'>написать</a>"
-    return caption
+        parts.append(f"<b>👤 Автор:</b> <a href='tg://user?id={author_id}'>написать</a>")
+    parts.append(BOT_PROMO_LINE)
+    return "\n".join(parts)
 
 
 def _is_moderator(user_id: int, moderators: Sequence[int]) -> bool:
@@ -414,9 +717,14 @@ async def _ensure_subscription(
     if is_member:
         return True
     link = _get_channel_link(settings)
+    channel_ref = (
+        f" @{settings.required_channel_username}"
+        if settings.required_channel_username
+        else ""
+    )
     await message.answer(
         (
-            "Для использования бота подпишись на канал и нажми кнопку ниже."
+            f"Для использования бота подпишись на канал{channel_ref} и нажми кнопку ниже."
         ),
         reply_markup=subscription_keyboard(link),
     )
@@ -455,3 +763,35 @@ def _format_price(value: str) -> str:
         formatted = f"{int(digits):,}".replace(",", " ")
         return f"{formatted} ₽"
     return value
+
+
+def _resolve_status_label(ad: Ad) -> Optional[str]:
+    if ad.ad_type == "sell":
+        return ad.status_label or STATUS_AVAILABLE_LABEL
+    return ad.status_label or STATUS_ACTIVE_LABEL
+
+
+def _get_status_options(ad_type: str) -> dict[str, str]:
+    if ad_type == "buy":
+        return {
+            AD_STATUS_ACTIVE: STATUS_ACTIVE_LABEL,
+            AD_STATUS_INACTIVE: STATUS_INACTIVE_LABEL,
+        }
+    return {
+        AD_STATUS_AVAILABLE: STATUS_AVAILABLE_LABEL,
+        AD_STATUS_SOLD: STATUS_SOLD_LABEL,
+    }
+
+
+def _extract_message_id_from_input(text: str) -> Optional[int]:
+    stripped = text.strip()
+    if stripped.isdigit():
+        return int(stripped)
+    pattern = re.compile(r"(?:https?://)?t\.me/(?:c/\d+/|[\w_]+/)(\d+)")
+    match = pattern.search(stripped)
+    if match:
+        try:
+            return int(match.group(1))
+        except ValueError:
+            return None
+    return None

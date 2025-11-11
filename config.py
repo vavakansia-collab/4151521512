@@ -5,7 +5,7 @@ from typing import Optional, Sequence
 
 
 # === Редактируйте значения ниже, чтобы настроить бота ===
-BOT_TOKEN = "8297858036:AAFzYMDktGKYlTPHOKWWFmq94NO7-BZH-K4"
+BOT_TOKEN = "8297858036:AAH0tFPUXFo4vz-dgaNZ1D6ykM6HxfvpS7c"
 MODERATION_CHAT_ID = -1003282434967
 MARKETPLACE_CHAT_ID = -1003227133832
 ADMIN_IDS = [5176827870]

@@ -24,6 +24,9 @@ class Ad:
     updated_at: str
     moderator_id: Optional[int]
     rejection_reason: Optional[str]
+    ad_type: str
+    status_label: Optional[str]
+    marketplace_message_id: Optional[int]
 
 
 class Database:
@@ -54,17 +57,21 @@ class Database:
                         ad_id INTEGER PRIMARY KEY AUTOINCREMENT,
                         author_id INTEGER NOT NULL,
                         description TEXT NOT NULL,
-                        price INTEGER NOT NULL,
+                        price TEXT NOT NULL,
                         photos TEXT NOT NULL,
                         status TEXT NOT NULL DEFAULT 'draft',
                         created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                         updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                         moderator_id INTEGER,
                         rejection_reason TEXT,
+                        ad_type TEXT NOT NULL DEFAULT 'sell',
+                        status_label TEXT,
+                        marketplace_message_id INTEGER,
                         FOREIGN KEY (author_id) REFERENCES users (user_id)
                     );
                     """
                 )
+                await self._ensure_ads_columns(db)
                 await db.commit()
             self._initialised = True
 
@@ -94,22 +101,38 @@ class Database:
         description: str,
         price: str,
         photos: list[str],
+        ad_type: str = "sell",
+        status: str = "draft",
+        status_label: Optional[str] = None,
     ) -> int:
         await self.init()
         photos_json = json.dumps(photos)
         async with aiosqlite.connect(self.path) as db:
             cursor = await db.execute(
                 """
-                INSERT INTO ads (author_id, description, price, photos, status, created_at, updated_at)
-                VALUES (?, ?, ?, ?, 'draft', ?, ?);
+                INSERT INTO ads (
+                    author_id,
+                    description,
+                    price,
+                    photos,
+                    status,
+                    created_at,
+                    updated_at,
+                    ad_type,
+                    status_label
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     author_id,
                     description,
                     price,
                     photos_json,
+                    status,
                     datetime.utcnow(),
                     datetime.utcnow(),
+                    ad_type,
+                    status_label,
                 ),
             )
             await db.commit()
@@ -184,4 +207,62 @@ class Database:
             updated_at=row["updated_at"],
             moderator_id=row["moderator_id"],
             rejection_reason=row["rejection_reason"],
+            ad_type=row["ad_type"] if "ad_type" in row.keys() else "sell",
+            status_label=row["status_label"] if "status_label" in row.keys() else None,
+            marketplace_message_id=row["marketplace_message_id"]
+            if "marketplace_message_id" in row.keys()
+            else None,
         )
+
+    async def _ensure_ads_columns(self, db: aiosqlite.Connection) -> None:
+        async with db.execute("PRAGMA table_info(ads);") as cursor:
+            columns = [row[1] async for row in cursor]
+        if "ad_type" not in columns:
+            await db.execute(
+                "ALTER TABLE ads ADD COLUMN ad_type TEXT NOT NULL DEFAULT 'sell';"
+            )
+        if "status_label" not in columns:
+            await db.execute("ALTER TABLE ads ADD COLUMN status_label TEXT;")
+        if "marketplace_message_id" not in columns:
+            await db.execute("ALTER TABLE ads ADD COLUMN marketplace_message_id INTEGER;")
+
+    async def get_ad_by_marketplace_message(
+        self, message_id: int
+    ) -> Optional[Ad]:
+        await self.init()
+        async with aiosqlite.connect(self.path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT * FROM ads WHERE marketplace_message_id = ?;",
+                (message_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+                if row is None:
+                    return None
+                return self._row_to_ad(row)
+
+    async def set_marketplace_message(self, ad_id: int, message_id: int) -> None:
+        await self.init()
+        async with aiosqlite.connect(self.path) as db:
+            await db.execute(
+                """
+                UPDATE ads
+                SET marketplace_message_id = ?, updated_at = ?
+                WHERE ad_id = ?;
+                """,
+                (message_id, datetime.utcnow(), ad_id),
+            )
+            await db.commit()
+
+    async def update_status_label(self, ad_id: int, status_label: str) -> None:
+        await self.init()
+        async with aiosqlite.connect(self.path) as db:
+            await db.execute(
+                """
+                UPDATE ads
+                SET status_label = ?, updated_at = ?
+                WHERE ad_id = ?;
+                """,
+                (status_label, datetime.utcnow(), ad_id),
+            )
+            await db.commit()
